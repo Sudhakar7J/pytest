@@ -448,6 +448,26 @@ class TestCustomConftests:
         assert result.ret == 0
         result.stdout.fnmatch_lines(["*2 passed*"])
 
+    def test_collect_ignore_allows_explicit_subpath(self, pytester: Pytester) -> None:
+        """An explicitly passed path should be collected even when its parent
+        is ignored (#12605).
+        """
+        p = pytester.mkdir("subproject")
+        p.joinpath("ignored").mkdir()
+        p.joinpath("ignored", "test_ignored.py").write_text(
+            "def test_ignored(): pass", encoding="utf-8"
+        )
+        p.joinpath("wanted").mkdir()
+        p.joinpath("wanted", "test_wanted.py").write_text(
+            "def test_wanted(): pass", encoding="utf-8"
+        )
+        pytester.makepyfile(test_top="def test_top(): pass")
+        result = pytester.runpytest(
+            "--ignore=subproject", ".", "subproject/wanted", "-q"
+        )
+        result.stdout.fnmatch_lines(["*2 passed*"])
+        result.stdout.no_fnmatch_line("*test_ignored*")
+
     def test_pytest_fs_collect_hooks_are_seen(self, pytester: Pytester) -> None:
         pytester.makeconftest(
             """

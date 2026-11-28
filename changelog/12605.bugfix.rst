@@ -1,0 +1,1 @@
+Explicitly requested collection paths are now collected even when they fall under an :option:`--ignore` or :confval:`collect_ignore_glob` path.

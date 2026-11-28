@@ -449,8 +449,23 @@ def pytest_ignore_collect(collection_path: Path, config: Config) -> bool | None:
     if excludeopt:
         ignore_paths.extend(absolutepath(x) for x in excludeopt)
 
-    if collection_path in ignore_paths:
-        return True
+    if ignore_paths:
+        session = config.pluginmanager.get_plugin("session")
+        initialpaths: frozenset[Path] = getattr(session, "_initialpaths", frozenset())
+        for ignore_path in ignore_paths:
+            if collection_path == ignore_path or ignore_path in collection_path.parents:
+                protected = any(
+                    (p == ignore_path or ignore_path in p.parents)
+                    and (
+                        collection_path == p
+                        or collection_path in p.parents
+                        or p in collection_path.parents
+                    )
+                    for p in initialpaths
+                )
+                if not protected:
+                    return True
+                break
 
     ignore_globs = config._getconftest_pathlist(
         "collect_ignore_glob", path=collection_path.parent
@@ -460,8 +475,29 @@ def pytest_ignore_collect(collection_path: Path, config: Config) -> bool | None:
     if excludeglobopt:
         ignore_globs.extend(absolutepath(x) for x in excludeglobopt)
 
-    if any(fnmatch.fnmatch(str(collection_path), str(glob)) for glob in ignore_globs):
-        return True
+    if ignore_globs:
+        session = config.pluginmanager.get_plugin("session")
+        initialpaths: frozenset[Path] = getattr(session, "_initialpaths", frozenset())
+        for glob in ignore_globs:
+            glob_str = str(glob)
+            if fnmatch.fnmatch(str(collection_path), glob_str) or any(
+                fnmatch.fnmatch(str(p), glob_str) for p in collection_path.parents
+            ):
+                protected = any(
+                    (
+                        fnmatch.fnmatch(str(p), glob_str)
+                        or any(fnmatch.fnmatch(str(pp), glob_str) for pp in p.parents)
+                    )
+                    and (
+                        collection_path == p
+                        or collection_path in p.parents
+                        or p in collection_path.parents
+                    )
+                    for p in initialpaths
+                )
+                if not protected:
+                    return True
+                break
 
     allow_in_venv = config.getoption("collect_in_virtualenv")
     if not allow_in_venv and _in_venv(collection_path):
@@ -838,14 +874,38 @@ class Session(nodes.Collector):
 
             if not self.config.getoption("keepduplicates"):
                 # Normalize the collection arguments -- remove duplicates and overlaps.
-                self._initial_parts = normalize_collection_arguments(collection_args)
+                ignore_paths = [
+                    absolutepath(x) for x in self.config.getoption("ignore") or ()
+                ]
+                normalized = normalize_collection_arguments(collection_args)
+                self._initial_parts = normalized
+                # Keep explicit args that are subsumed but under ignored paths as
+                # initialpaths so ignore rules allow descending to them (#12605).
+                self._initialpaths_extra: list[Path] = []
+                for arg in collection_args:
+                    if arg in normalized:
+                        continue
+                    if not any(
+                        arg.path == ip or ip in arg.path.parents for ip in ignore_paths
+                    ):
+                        continue
+                    if any(
+                        is_collection_argument_subsumed_by(arg, kept)
+                        for kept in normalized
+                    ):
+                        self._initialpaths_extra.append(arg.path)
             else:
                 self._initial_parts = collection_args
+                self._initialpaths_extra = []
 
             for collection_argument in self._initial_parts:
                 initialpaths.append(collection_argument.path)
                 initialpaths_with_parents.append(collection_argument.path)
                 initialpaths_with_parents.extend(collection_argument.path.parents)
+            for extra in getattr(self, "_initialpaths_extra", []):
+                initialpaths.append(extra)
+                initialpaths_with_parents.append(extra)
+                initialpaths_with_parents.extend(extra.parents)
             self._initialpaths = frozenset(initialpaths)
             self._initialpaths_with_parents = frozenset(initialpaths_with_parents)
 
@@ -1238,5 +1298,6 @@ def normalize_collection_arguments(
         if last_kept is None or not is_collection_argument_subsumed_by(arg, last_kept):
             normalized.append(arg)
             last_kept = arg
+        # (subsumed args under ignore paths are handled in perform_collect)
     normalized.sort(key=lambda arg: arg.original_index)
     return normalized
