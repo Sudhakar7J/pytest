@@ -22,12 +22,11 @@ import os
 from pathlib import Path
 import platform
 import re
-import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
-import time
 import traceback
 from typing import Any
 from typing import Final
@@ -1362,49 +1361,12 @@ class Pytester:
         return None
 
     @staticmethod
-    def _write_stdin_bytes(
-        stdin_file: IO[bytes],
-        input_bytes: bytes,
-        cancel_event: threading.Event | None = None,
-    ) -> None:
+    def _write_stdin_bytes(stdin_file: IO[bytes], input_bytes: bytes) -> None:
         try:
-            fd = stdin_file.fileno()
-        except Exception:
-            fd = -1
-        try:
-            if cancel_event is None or fd < 0:
-                stdin_file.write(input_bytes)
-                return
-            try:
-                import os
-
-                os.set_blocking(fd, False)
-            except Exception:
-                stdin_file.write(input_bytes)
-                return
-            view = memoryview(input_bytes)
-            pos = 0
-            while pos < len(view):
-                if cancel_event.is_set():
-                    break
-                try:
-                    n = os.write(fd, view[pos:])
-                except BlockingIOError:
-                    try:
-                        select.select([], [fd], [], 0.1)
-                    except Exception:
-                        cancel_event.wait(0.1)
-                    continue
-                except InterruptedError:
-                    continue
-                except OSError:
-                    # Child exited without reading stdin (BrokenPipeError /
-                    # ConnectionResetError on Windows).
-                    break
-                if n <= 0:
-                    break
-                pos += n
+            stdin_file.write(input_bytes)
         except OSError:
+            # Child exited without reading stdin (BrokenPipeError /
+            # ConnectionResetError on Windows).
             pass
         finally:
             with contextlib.suppress(OSError):
@@ -1502,65 +1464,39 @@ class Pytester:
         print("running:", *cmdargs)
         print("     in:", Path.cwd())
 
-        with p1.open("w", encoding="utf8") as f1, p2.open("w", encoding="utf8") as f2:
+        with contextlib.ExitStack() as stack:
+            f1 = stack.enter_context(p1.open("w", encoding="utf8"))
+            f2 = stack.enter_context(p2.open("w", encoding="utf8"))
             instant = timing.Instant()
-            popen = self.popen(
-                cmdargs,
-                stdin=subprocess.PIPE if isinstance(stdin, bytes) else stdin,
-                stdout=f1,
-                stderr=f2,
-            )
-            stdin_writer: threading.Thread | None = None
-            stdin_cancel: threading.Event | None = None
+            stdin_arg: NotSetType | bytes | IO[Any] | int = stdin
             if isinstance(stdin, bytes):
-                assert popen.stdin is not None
-                stdin_file = popen.stdin
-                # Prevent accidental writes/closes from racing with the writer.
-                popen.stdin = None
-                stdin_cancel = threading.Event()
-                stdin_writer = threading.Thread(
-                    target=self._write_stdin_bytes,
-                    args=(stdin_file, stdin, stdin_cancel),
-                    daemon=True,
-                )
-                stdin_writer.start()
-            elif popen.stdin is not None:
+                # Feed bytes from a regular temporary file rather than a pipe:
+                # no background writer thread, no blocking pipe, and no risk of
+                # a grandchild inheriting the read end and keeping it open.
+                stdin_tmp = stack.enter_context(tempfile.TemporaryFile(mode="w+b"))
+                stdin_tmp.write(stdin)
+                stdin_tmp.seek(0)
+                stdin_arg = stdin_tmp
+            popen = self.popen(cmdargs, stdin=stdin_arg, stdout=f1, stderr=f2)
+            if popen.stdin is not None:
                 popen.stdin.close()
 
-            def _join_stdin_writer(deadline: float | None) -> None:
-                if stdin_writer is None:
-                    return
-                if deadline is None:
-                    stdin_writer.join()
-                    return
-                remaining = max(0.0, deadline - time.monotonic())
-                stdin_writer.join(timeout=remaining)
+            def handle_timeout() -> None:
+                __tracebackhide__ = True
 
-            timed_out = False
-            try:
-                if timeout is None:
-                    ret = popen.wait()
-                else:
-                    try:
-                        ret = popen.wait(timeout)
-                    except subprocess.TimeoutExpired:
-                        timed_out = True
-                        timeout_message = (
-                            f"{timeout} second timeout expired running: {cmdargs}"
-                        )
-                        if stdin_cancel is not None:
-                            stdin_cancel.set()
-                        popen.kill()
-                        popen.wait()
-                        _join_stdin_writer(time.monotonic() + 1)
-                        raise self.TimeoutExpired(timeout_message)
-            finally:
-                if not timed_out:
-                    if stdin_cancel is not None:
-                        stdin_cancel.set()
-                    _join_stdin_writer(
-                        None if timeout is None else time.monotonic() + 1
-                    )
+                timeout_message = f"{timeout} second timeout expired running: {cmdargs}"
+
+                popen.kill()
+                popen.wait()
+                raise self.TimeoutExpired(timeout_message) from None
+
+            if timeout is None:
+                ret = popen.wait()
+            else:
+                try:
+                    ret = popen.wait(timeout)
+                except subprocess.TimeoutExpired:
+                    handle_timeout()
             f1.flush()
             f2.flush()
 
